@@ -29,10 +29,6 @@ If you'd rather install by hand, copy the DLLs and `focmp.ini` from the release 
 
 Open **COOP**, choose **Host** and invite your friends. Everyone needs their own copy of the game, matching game and FOCMP versions, and has to join before the run starts. If the whole team goes down, dismissing the death screen brings everyone back to the same lobby for another run.
 
-A co-op run is saved the way a single-player run is: the game's autosave keeps one save per player, your modded save, so starting a new co-op run replaces the run that was in it. To pick a run up again, the host turns on **Start from save** in the lobby. Each player loads their own guns, cards, perks and health. The lobby shows each saved level. A normal start requires matching progression. With **Start anyway**, the host can bring a player with a valid save to the host’s stage and difficulty. The returning player keeps their loadout and receives no rewards for skipped stages. Changing the toggle clears ready votes. A missing or finished save blocks the start; turn the toggle off to start a new run. As in single player, a team wipe ends the save.
-
-Version 1.0.04 starts with an empty modded run slot and carries forward your unlocks. When that slot is empty, **Start from save** can import a copy of your valid single-player run. Subsequent resumes use your modded slot. The host supplies shared stage targets and boss conditions, and the normal co-op shared economy still applies.
-
 Mod settings live in `focmp.ini` in the game folder. Modded saves are kept apart from your normal ones.
 
 If something goes wrong, [open an issue](https://github.com/ojasookert/focmp/issues) with your FOCMP version, operating system, whether you were hosting or joining, and what happened. Include steps to reproduce it, any error messages, and relevant log files or screenshots if available.
