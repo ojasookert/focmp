@@ -19,7 +19,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL: u32 = 37;
+pub const PROTOCOL: u32 = 38;
 pub const MAX_PLAYERS: usize = 3;
 pub const DEFAULT_PORT: u16 = 47900;
 const MAX_FRAME: u32 = 1 << 20;
@@ -117,9 +117,12 @@ pub enum Msg {
     Tick(Tick),
     ShotDefinitionRequest {run:u64,owner:PeerId,id:u64},
     ShotDefinition {run:u64,id:u64,graph:crate::coop::shot_graph::Graph},
-    PurchaseRequest {run:u64,id:u64,cost:f64,room:String,level:u32,sub:u32,perk_reroll:bool},
+    LabOffers {run:u64, level:u32, sub:u32, offers:Vec<crate::coop::economy::CardOffer>},
+    PackOffer {run:u64, id:u64, level:u32, sub:u32, shown:bool},
+    CardReward {run:u64, id:u64},
+    PurchaseRequest {run:u64,id:u64,cost:f64,room:String,level:u32,sub:u32,perk_reroll:bool,reward_slot:Option<u8>,lab_reroll:bool},
     PurchaseResult {run:u64,peer:PeerId,id:u64,ok:bool},
-    PurchaseDone {run:u64,id:u64,applied:bool},
+    PurchaseDone {run:u64,id:u64,applied:bool,money_card:bool},
     TeamGameOver { run:u64 },
     Ping(u64),
     Pong(u64),
@@ -180,6 +183,8 @@ impl Msg {
             Self::PropHit{committed,hit} => (!committed || from==0) && hit.sane(),
             Self::ShotDefinitionRequest{run,owner,..}=>*run!=0&&(*owner as usize)<MAX_PLAYERS,
             Self::ShotDefinition{run,graph,..}=>*run!=0&&graph.sane(),
+            Self::LabOffers{run, offers, ..} => from != 0 && *run != 0 && offers.len() <= 64 && offers.iter().all(|o| o.sane()),
+            Self::PackOffer{run, id, ..} | Self::CardReward{run, id} => from != 0 && *run != 0 && *id != 0,
             Self::PurchaseRequest{run,id,cost,room,..}=>*run!=0&&*id!=0&&cost.is_finite()&&(0.0..1e9).contains(cost)&&valid_room(room),
             Self::PurchaseResult{run,peer,id,..}=>from==0&&*run!=0&&*id!=0&&(*peer as usize)<MAX_PLAYERS,
             Self::PurchaseDone{run,id,..}=>*run!=0&&*id!=0,
@@ -287,7 +292,7 @@ pub struct Tick {
 #[derive(Encode, Decode, Clone, Debug)]
 pub struct EnemyHit {
     pub gid:u16, pub room:String, pub level:u32, pub sub:u32,
-    pub amount:f64, pub x:f64, pub y:f64, pub kx:f64, pub ky:f64,
+    pub amount:f64, pub x:f64, pub y:f64, pub kx:f64, pub ky:f64, pub absorbed:bool,
     pub dtype:u8, pub scale:f64, pub flag:bool, pub extra:Option<f64>,
 }
 impl EnemyHit {
@@ -699,7 +704,10 @@ impl Net {
         }
         if let Some(saves) = saves {
             let Some(host) = saves[0] else { return Err("Host needs a valid saved run".into()); };
-            if a.peers.iter().any(|p| saves[p.id as usize] != Some(host)) {
+            if a.peers.iter().any(|p| saves[p.id as usize].is_none()) {
+                return Err("Every player needs a valid saved run".into());
+            }
+            if a.peers.iter().filter_map(|p| saves[p.id as usize]).any(|save| !save.can_resume_at(host, force)) {
                 return Err("Every player needs matching saved progression".into());
             }
         }

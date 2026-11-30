@@ -59,6 +59,8 @@ fn play_death(s:*mut c_void) {
     let Some(g)=G::new() else{return};let Some(e)=(unsafe{g.rt.builtin_var_of("id",s)}) else{return};
     let gid=g.num(e,"focmp_gid") as u16;
     let Some(d)=PENDING_DEATH.lock().unwrap().remove(&gid) else{return};
+    let entry = DEATH_ENTER.load(Ordering::Relaxed);
+    if entry == 0 { return; }
     for (k,v) in [("x",d.x),("y",d.y),("image_angle",d.angle)] {g.set(e,k,real(v as f64));}
     // The native death entry picks the corpse sprite (plasma, black hole, ...) from this.
     if let Some(dtype)=d.dtype {g.set(e,"dmg_type_last",real(dtype as f64));}
@@ -67,7 +69,7 @@ fn play_death(s:*mut c_void) {
     }
     // Gameplay attachments are resolved by the host, while debris and blood run locally.
     g.set(e,"Boompack",real(-4.0));g.set(e,"array_sticky",g.call("array_create",&[real(0.0)]));
-    let f:crate::hooks::ScriptFn=unsafe{std::mem::transmute(DEATH_ENTER.load(Ordering::Relaxed))};let mut ret=V::undefined();
+    let f:crate::hooks::ScriptFn=unsafe{std::mem::transmute(entry)};let mut ret=V::undefined();
     unsafe{f(s,s,&mut ret,0,std::ptr::null_mut())};
     g.set(e,"focmp_death_played",boolean(true));DEAD_VISUALS.fetch_add(1,Ordering::Relaxed);
 }
@@ -289,6 +291,7 @@ fn apply_remote_hits(s: *mut c_void) {
         let mut ret = RValue::undefined();
         {
             let _presentation = super::damage_numbers::host_damage();
+            let _knockback = super::ai::Knockback::for_hit(g, e, hit.absorbed);
             unsafe { set_damage(s, s, &mut ret, ptrs.len() as i32, ptrs.as_mut_ptr()) };
         }
         super::ai::note_aggro(e, peer);

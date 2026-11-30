@@ -74,6 +74,7 @@ pub unsafe fn hit(s: *mut c_void, n: i32, args: *mut *mut V) -> V {
         y: a[2].as_f64().unwrap_or(f64::NAN),
         kx: g.num(a[3], "x"),
         ky: g.num(a[3], "y"),
+        absorbed: super::ai::local_absorber(g) && g.exists(a[7]) && super::ai::attacker_peer_inst(g, a[7]) == Some(super::MY_ID.load(Ordering::Relaxed)),
         dtype: a[4].as_f64().unwrap_or(1.0) as u8,
         scale: a[5].as_f64().unwrap_or(0.0),
         flag: truthy(&a[6]),

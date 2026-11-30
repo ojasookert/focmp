@@ -705,7 +705,7 @@ fn refresh_lobby(g: G, c: &mut Coop, pages: V, active: &str) {
     let connected = c.net.as_ref().is_some_and(|n| n.connected() && n.my_id < MAX_PLAYERS as u8);
     let host = c.net.as_ref().is_some_and(|n| n.role == Role::Host);
     if active == CONFIRM_PAGE {
-        action(g, g.arr_get(items, 1), connected && host && c.start_blocker().is_none(), "page_coop_act_force_start");
+        action(g, g.arr_get(items, 1), connected && host && c.start_blocker(true).is_none(), "page_coop_act_force_start");
         return;
     }
     let item = |role: &str| lobby_item(g, items, role);
@@ -725,9 +725,9 @@ fn refresh_lobby(g: G, c: &mut Coop, pages: V, active: &str) {
     for (role, target) in [("color_prev", "page_coop_act_color_prev"), ("color_next", "page_coop_act_color_next")] {
         if let Some(arrow) = item(role) { action(g, arrow, connected, target); }
     }
-    let startable = connected && host && c.start_blocker().is_none();
+    let startable = connected && host && c.start_blocker(false).is_none();
     if let Some(start) = item("start") { action(g, start, startable && c.everyone_ready(), "page_coop_act_start"); }
-    if let Some(force) = item("force") { action(g, force, startable && !c.everyone_ready(), CONFIRM_PAGE); }
+    if let Some(force) = item("force") { action(g, force, connected && host && c.start_blocker(true).is_none() && (!startable || !c.everyone_ready()), CONFIRM_PAGE); }
 }
 
 /// Replace only the lobby page's drawing. The native menu still owns mouse,
@@ -791,7 +791,18 @@ fn draw_panel(g: G, page: V, c: &Coop, confirm: bool) {
         let readiness = if waiting == 0 { "Everyone is ready.".into() } else { format!("{waiting} player{} not ready.", if waiting == 1 { " is" } else { "s are" }) };
         text(72.0, 113.0, &readiness, white);
         text(72.0, 150.0, if c.saved_run { "Everyone loads their own saved loadout." } else { "Everyone will move to difficulty selection." }, white);
-        text(72.0, 178.0, "Players cannot join once the run starts.", muted);
+        if let Some(stage) = c.save_checkpoints[0].filter(|_| c.saved_run) {
+            let mut y = 178.0;
+            for (id, name, _) in &roster {
+                if let Some(old) = c.save_checkpoints[*id as usize].filter(|old| *old != stage) {
+                    let name = fit(g, name, 180.0);
+                    text(72.0, y, &format!("{name}   {}.{} → {}.{}", old.level, old.sub, stage.level, stage.sub), accent);
+                    y += 20.0;
+                }
+            }
+        } else {
+            text(72.0, 178.0, "Players cannot join once the run starts.", muted);
+        }
         if !connected { text(72.0, 210.0, "The lobby is no longer connected.", accent); }
     } else {
         text(MARGIN_X, 54.0, "CO-OP LOBBY", accent);
@@ -862,7 +873,7 @@ fn draw_panel(g: G, page: V, c: &Coop, confirm: bool) {
         let message = if let Some(error) = &c.menu.start_error { error.clone() }
             else if c.away(0) { "Waiting for the host to return to the lobby.".into() }
             else if away > 0 { format!("Waiting for {away} player{} to return to the lobby.", if away == 1 { "" } else { "s" }) }
-            else if let Some(error) = c.save_start_error() { error }
+            else if let Some(error) = c.save_start_error(false) { error }
             else if c.saved_run { "Matching saves. Each player keeps their own loadout.".into() }
             else if !connected { "Leave this lobby to host or join another.".into() }
             else if host && waiting == 0 { "Everyone is ready. Start the run when you're ready.".into() }

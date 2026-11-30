@@ -255,12 +255,12 @@ impl Coop {
     }
 
     /// Why the host cannot start a run right now, if anything.
-    pub fn start_blocker(&self) -> Option<String> {
+    pub fn start_blocker(&self, force: bool) -> Option<String> {
         let n = self.net.as_ref()?;
         if n.peers.iter().any(|p| self.away(p.id)) {
             return Some("Waiting for everyone to return to the lobby".into());
         }
-        self.save_start_error()
+        self.save_start_error(force)
     }
 
     /// Everyone in the session including us: (id, name, is_me).
@@ -365,7 +365,7 @@ impl Coop {
                         msg @ (Msg::ShotDefinitionRequest{..}|Msg::ShotDefinition{..})=>{
                             if let Some(net)=&self.net{self.projectiles.message(net,from,msg);}
                         }
-                        msg @ (Msg::PurchaseRequest{..}|Msg::PurchaseResult{..}|Msg::PurchaseDone{..})=>economy::receive(g,self,from,msg),
+                        msg @ (Msg::LabOffers{..}|Msg::PackOffer{..}|Msg::CardReward{..}|Msg::PurchaseRequest{..}|Msg::PurchaseResult{..}|Msg::PurchaseDone{..})=>economy::receive(g,self,from,msg),
                         Msg::TeamGameOver{run} => {if from==0&&run==rooms::RUN_SEED.load(Ordering::Relaxed){life::game_over();}},
                         Msg::Ping(t) => {
                             if let Some(n) = &self.net {
@@ -377,10 +377,10 @@ impl Coop {
                         Msg::StartRun { seed, rules, save } => {
                             if from == 0 {
                                 if rooms::RUN_SEED.load(Ordering::Relaxed) == 0 {
-                                    if let Some(world) = &save {
-                                        if self.saved_local.as_ref().is_none_or(|s| s.world.checkpoint != world.checkpoint) {
+                                    if save.is_some() {
+                                        if self.saved_local.is_none() {
                                             self.leave(g);
-                                            self.status = "Cannot start: own saved progression does not match host".into();
+                                            self.status = "Cannot start: a valid local save is required".into();
                                             continue;
                                         }
                                     } else if let Err(error) = crate::saves::prepare_fresh(g) {
@@ -487,14 +487,14 @@ impl Coop {
         }
     }
 
-    pub fn save_start_error(&self) -> Option<String> {
+    pub fn save_start_error(&self, force: bool) -> Option<String> {
         if !self.saved_run { return None; }
         let n = self.net.as_ref()?;
         let Some(host) = self.save_checkpoints[0] else { return Some("Host needs a valid saved run".into()); };
         for peer in &n.peers {
             match self.save_checkpoints[peer.id as usize] {
                 None => return Some(format!("Player {} needs a valid saved run", peer.id + 1)),
-                Some(p) if p != host => return Some("Saves must match level, sublevel and difficulty".into()),
+                Some(p) if !p.can_resume_at(host, force) => return Some("Saves must match level, sublevel and difficulty".into()),
                 _ => {}
             }
         }
@@ -646,7 +646,7 @@ pub fn start_run_local(seed: u64, saved: Option<(&crate::saves::Prepared, &crate
 /// Host: pick a run seed, tell everyone, start locally.
 pub fn host_start_run(c: &mut Coop, force: bool) -> String {
     if rooms::RUN_SEED.load(Ordering::Relaxed) != 0 { return "run already started".into(); }
-    if let Some(error) = c.start_blocker() { return error; }
+    if let Some(error) = c.start_blocker(force) { return error; }
     let Some(n) = &mut c.net else { return "not in a session".into() };
     if n.role != Role::Host {
         return "only the host can start the run".into();
@@ -899,7 +899,7 @@ pub fn console(args: &[String]) -> String {
         ["testhit", gid, amount] | ["testhit", gid, amount, _] => match (gid.parse::<u16>(), amount.parse::<f64>(), a.get(3).unwrap_or(&"1").parse::<u8>()) {
             (Ok(gid), Ok(amount), Ok(dtype)) if dtype < 16 => {
                 let (level,sub)=rooms::level_sub(g);
-                let hit=crate::net::EnemyHit{gid,room:g.room_name(),level,sub,amount,x:0.0,y:0.0,kx:0.0,ky:0.0,dtype,scale:1.0,flag:true,extra:None};
+                let hit=crate::net::EnemyHit{gid,room:g.room_name(),level,sub,amount,x:0.0,y:0.0,kx:0.0,ky:0.0,absorbed:false,dtype,scale:1.0,flag:true,extra:None};
                 if !hit.sane() || rooms::RUN_SEED.load(Ordering::Relaxed)==0 || c.net.is_none() {
                     return "test hit requires a running session, nonzero enemy ID and finite damage below 1000000".into();
                 }
@@ -924,7 +924,7 @@ pub fn console(args: &[String]) -> String {
 fn status(c: &Coop) -> String {
     let mut s = format!("status: {}\n", c.status);
     s += &format!("start from save: {}\n", c.saved_run);
-    if let Some(error) = c.save_start_error() { s += &format!("saved start blocked: {error}\n"); }
+    if let Some(error) = c.save_start_error(false) { s += &format!("saved start blocked: {error}\n"); }
     if let Some(error) = &c.menu.start_error { s += &format!("save error: {error}\n"); }
     for (id, name, me) in c.roster() {
         let st = if me {

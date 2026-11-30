@@ -162,8 +162,44 @@ pub fn note_aggro(enemy: V, peer: PeerId) {
     AGGRO.lock().unwrap().insert(key(&enemy), (peer, Instant::now()));
 }
 
+pub(super) fn local_absorber(g: G) -> bool {
+    let perks = g.global("perk_settings");
+    crate::engine::is_struct(&perks) && truthy(&g.get(perks, "absorber"))
+}
+
+// Direction and strength still reach shield/reflection logic. Only the
+// enemy's native physical impulse gets the attacking player's multiplier.
+pub(super) struct Knockback(G, V, V);
+impl Knockback {
+    pub(super) fn for_hit(g: G, enemy: V, absorbed: bool) -> Option<Self> {
+        if !absorbed || super::rooms::RUN_SEED.load(Ordering::Relaxed) == 0 { return None; }
+        let previous = g.get(enemy, "knockback_fraction_master");
+        previous.as_f64()?;
+        g.set(enemy, "knockback_fraction_master", V::real(0.0));
+        Some(Self(g, enemy, previous))
+    }
+}
+impl Drop for Knockback {
+    fn drop(&mut self) {
+        if self.0.exists(self.1) { self.0.set(self.1, "knockback_fraction_master", self.2); }
+    }
+}
+
+static ENEMY_CREATE: AtomicUsize = AtomicUsize::new(0);
+unsafe extern "C-unwind" fn enemy_create(s: *mut c_void, o: *mut c_void) {
+    let native: unsafe extern "C-unwind" fn(*mut c_void, *mut c_void) =
+        unsafe { std::mem::transmute(ENEMY_CREATE.load(Ordering::Relaxed)) };
+    unsafe { native(s, o) };
+    if let Some(g) = G::new().filter(|g| super::rooms::RUN_SEED.load(Ordering::Relaxed) != 0 && local_absorber(*g)) {
+        if let Some(enemy) = unsafe { g.rt.builtin_var_of("id", s) } {
+            // Base Create initializes this to one, then zeros it for the local perk.
+            g.set(enemy, "knockback_fraction_master", V::real(1.0));
+        }
+    }
+}
 pub fn install_hooks(g: G) {
     for (name, hook, slot) in [
+        ("gml_Object_objEnemyMASTER_Create_0", enemy_create as *const (), &ENEMY_CREATE),
         (SET_DAMAGE, hk_set_damage as *const (), &ORIG_SET_DAMAGE),
         ("gml_Script_anon@1333@___struct___609@gml_Object_objEnemyMeleeBig_Create_0",
             chainsaw_step as *const (), &CHAINSAW_STEP),
@@ -228,13 +264,15 @@ unsafe extern "C-unwind" fn find_instance(r: *mut V, s: *mut c_void, o: *mut c_v
 }
 
 /// Peer responsible for a damage source instance (bullet, melee, explosion...).
-fn attacker_peer_inst(g: G, id: V) -> Option<PeerId> {
+pub(super) fn attacker_peer_inst(g: G, id: V) -> Option<PeerId> {
     if let Some(p) = g.get(id, "focmp_peer").as_f64() {
         return Some(p as PeerId);
     }
     let me = super::MY_ID.load(Ordering::Relaxed);
     let player = g.first("objPlayer");
-    if player.is_some_and(|p| key(&p) == key(&id)) || truthy(&g.get(id, "player_made")) {
+    let source = g.get(id, "dmg_source").as_f64();
+    if player.is_some_and(|p| key(&p) == key(&id) || source.is_some_and(|v| g.get(p, "dmg_source").as_f64() == Some(v)))
+        || truthy(&g.get(id, "player_made")) {
         return Some(me);
     }
     let owner = g.get(id, "Owner");
@@ -250,24 +288,7 @@ fn attacker_peer(g: G, other: *mut c_void) -> Option<PeerId> {
     if !g.exists(id) {
         return None;
     }
-    let tagged = g.get(id, "focmp_peer");
-    if let Some(p) = tagged.as_f64() {
-        return Some(p as PeerId);
-    }
-    let me = super::MY_ID.load(Ordering::Relaxed);
-    let obj = unsafe { g.rt.builtin_var_of("object_index", other) }?;
-    let player = g.asset("objPlayer");
-    if key(&obj) == key(&player) {
-        return Some(me);
-    }
-    if truthy(&g.get(id, "player_made")) {
-        return Some(me);
-    }
-    let owner = g.get(id, "Owner");
-    if g.exists(owner) && g.first("objPlayer").is_some_and(|p| key(&p) == key(&owner)) {
-        return Some(me);
-    }
-    None
+    attacker_peer_inst(g, id)
 }
 
 unsafe extern "C-unwind" fn hk_set_damage(
@@ -288,20 +309,17 @@ unsafe extern "C-unwind" fn hk_set_damage(
         if !ret.is_null() { unsafe { *ret = value }; }
         return ret;
     }
+    let Some(g) = G::new() else { return unsafe { orig(self_, other, ret, argc, args) }; };
+    let enemy = unsafe { g.rt.builtin_var_of("id", self_) };
+    let src = if argc > 7 && !args.is_null() { unsafe { **args.add(7) } } else { V::undefined() };
+    let peer = if g.exists(src) { attacker_peer_inst(g, src) } else { attacker_peer(g, other) };
     let r = {
         let _presentation = super::damage_numbers::host_damage();
+        let absorbed = peer == Some(super::MY_ID.load(Ordering::Relaxed)) && local_absorber(g);
+        let _knockback = enemy.and_then(|e| Knockback::for_hit(g, e, absorbed));
         unsafe { orig(self_, other, ret, argc, args) }
     };
-    if let Some(g) = G::new() {
-        let enemy = unsafe { g.rt.builtin_var_of("id", self_) };
-        // set_damage(dmg, x, y, knockback, type, _, _, source_instance, _): the
-        // source is argument 7; `other` is the enemy itself (bound method).
-        let src = if argc > 7 && !args.is_null() { unsafe { **args.add(7) } } else { RValue::undefined() };
-        let peer = if g.exists(src) {
-            attacker_peer_inst(g, src)
-        } else {
-            attacker_peer(g, other)
-        };
+    {
         if TRACE_DAMAGE.load(Ordering::Relaxed) {
             let other_obj = unsafe { g.rt.builtin_var_of("object_index", other) }
                 .map(|o| g.str_of(&g.call("object_get_name", &[o])))

@@ -1,7 +1,7 @@
 //! Isolate modded saves before the first native load. Never import an active run.
 //!
 //! A co-op run saves exactly where a modded single-player run does: the
-//! player's modded `savefile.json`, rewritten by the game's own autosave. There
+//! player's modded 1.0.04 run slot, rewritten by the game's own autosave. There
 //! is one save, the latest; "Start from save" resumes it and a team wipe ends it.
 use crate::{
     engine::{G, V},
@@ -17,9 +17,10 @@ use std::{
 // legacy save migration can then never write to the single-player file.
 static PROBE: Mutex<Option<String>> = Mutex::new(None);
 // The load that starts a saved co-op run: the file it reads and the host's stage.
-static LOAD_WORLD: Mutex<Option<(String, World)>> = Mutex::new(None);
+static LOAD_WORLD: Mutex<Option<(String, World, bool)>> = Mutex::new(None);
 static LOAD_FILE: AtomicUsize = AtomicUsize::new(0);
 static MAKE_SAVE: AtomicUsize = AtomicUsize::new(0);
+const RUN_FILE: &str = "savefile_1004.json";
 const MAX_RUN_SAVE: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
@@ -31,6 +32,9 @@ pub struct Checkpoint {
 }
 impl Checkpoint {
     pub fn sane(&self) -> bool { self.level < 1000 && self.sub < 1000 && self.total < 100000 && self.difficulty < 128 }
+    pub fn can_resume_at(self, host: Self, force: bool) -> bool {
+        self == host || force && (self.level, self.sub, self.total) != (host.level, host.sub, host.total)
+    }
     pub fn label(&self) -> String { format!("Save: {}.{}", self.level, self.sub) }
 }
 
@@ -43,10 +47,12 @@ pub struct World {
     pub target: Option<String>,
     pub target_type: Option<u8>,
     pub pick_perk: bool,
+    pub reset_hub_medkit: bool,
+    pub perk_reroll_factor: f64,
 }
 impl World {
     pub fn sane(&self) -> bool {
-        self.checkpoint.sane() && self.bosses.iter().all(|v| (-1..1000).contains(v))
+        (1.0..1e9).contains(&self.perk_reroll_factor) && self.checkpoint.sane() && self.bosses.iter().all(|v| (-1..1000).contains(v))
             && self.target.as_ref().is_none_or(|s| s.len() <= 128 && s.starts_with("R") && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
     }
 }
@@ -93,9 +99,14 @@ pub fn prepare_local(g: G) -> Result<Prepared, String> {
     }
     let base = save_base(g)?;
     let root = root().ok_or("save directory unavailable")?;
-    let own = format!("{base}/savefile.json");
+    let own = format!("{base}/{RUN_FILE}");
     let scratch = format!("{base}/coop_import/savefile.json");
-    let import = if root.join(&own).exists() { None } else {
+    let empty = match std::fs::metadata(root.join(&own)) {
+        Ok(meta) => meta.is_file() && meta.len() == 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.to_string()),
+    };
+    let import = if !empty { None } else {
         let source = root.join(base.trim_end_matches("_focmp")).join("savefile.json");
         let file = std::fs::File::open(source).map_err(|_| "No saved run found".to_string())?;
         let mut data = Vec::new();
@@ -134,6 +145,8 @@ pub fn prepare_local(g: G) -> Result<Prepared, String> {
             checkpoint,
             bosses: [g.num(data, "boss_i") as i32, g.num(data, "boss_i2") as i32],
             target, target_type: g.get(data, "room_target_type").as_f64().map(|n| n as u8),
+            reset_hub_medkit: crate::engine::truthy(&g.get(data, "reset_hub_medkit")),
+            perk_reroll_factor: g.get(data, "perk_reroll_factor").as_f64().unwrap_or(1.0),
             pick_perk: crate::engine::truthy(&g.get(data, "pick_perk")),
         };
         if !world.sane() { return Err("Unsupported saved progression".into()); }
@@ -151,16 +164,29 @@ pub fn load_run(g: G, local: &Prepared, world: &World) {
         crate::log("saves: cannot start the saved run: save directory is not ready");
         return;
     };
-    let own = format!("{base}/savefile.json");
+    let own = format!("{base}/{RUN_FILE}");
     if let Some(data) = &local.import {
-        // Never replaces a modded save: this player had none when the lobby checked.
+        // Recheck the destination after the lobby probe before importing.
         use std::io::Write;
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(root.join(&own)).and_then(|mut file| file.write_all(data)) {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+        match options.open(root.join(&own)).and_then(|mut file| {
+            if file.metadata()?.len() != 0 {
+                return Err(std::io::Error::other("the co-op slot was populated after admission"));
+            }
+            if let Err(error) = file.write_all(data).and_then(|_| file.sync_all()) {
+                file.set_len(0)?;
+                return Err(error);
+            }
+            Ok(())
+        }) {
             Ok(()) => crate::log("saves: imported the single-player run into the modded save"),
-            Err(error) => crate::log(&format!("saves: single-player run not imported: {error}")),
+            Err(error) => { crate::log(&format!("saves: single-player run not imported: {error}")); return; }
         }
     }
-    *LOAD_WORLD.lock().unwrap() = Some((own, world.clone()));
+    *LOAD_WORLD.lock().unwrap() = Some((own, world.clone(), local.world.checkpoint != world.checkpoint));
     if let Some(save) = g.first("objSaveGame") {
         g.call("method_call", &[g.get(save, "load")]);
     }
@@ -185,13 +211,24 @@ unsafe extern "C-unwind" fn load_file(s: *mut c_void, o: *mut c_void, r: *mut V,
     unsafe { original(s, o, r, n, a) };
     if let Some(g) = G::new() {
         let pending = LOAD_WORLD.lock().unwrap().clone();
-        if let Some((path, world)) = pending {
+        if let Some((path, world, changed_stage)) = pending {
             if n > 0 && !a.is_null() && !r.is_null() && crate::engine::is_struct(&unsafe { *r })
                 && path == g.str_of(&unsafe { **a }) {
                 let data = unsafe { *r };
-                // The lobby already matched level/sub/total/difficulty. Use
-                // the host's stage target and boss choices to generate one
-                // shared world without replacing anyone's personal loadout.
+                let checkpoint = world.checkpoint;
+                for (name, value) in [("level", checkpoint.level), ("sub", checkpoint.sub), ("total", checkpoint.total)] {
+                    g.set(data, name, V::real(value as f64));
+                }
+                let flags = g.call("array_create", &[V::real(7.0)]);
+                for i in 0..7 {
+                    g.call("array_set", &[flags, V::real(i as f64), crate::engine::boolean(checkpoint.difficulty & (1 << i) != 0)]);
+                }
+                g.set(data, "difficulty", flags);
+                g.set(data, "reset_hub_medkit", crate::engine::boolean(world.reset_hub_medkit));
+                g.set(data, "perk_reroll_factor", V::real(world.perk_reroll_factor));
+                // Lab stock is personal within a stage. Stock from the previous
+                // stage must be regenerated by the native lab for the new visit.
+                if changed_stage { g.call("variable_struct_remove", &[data, g.s("lab")]); }
                 g.set(data, "boss_i", V::real(world.bosses[0] as f64));
                 g.set(data, "boss_i2", V::real(world.bosses[1] as f64));
                 g.set(data, "room_target_string", world.target.as_ref().map_or(V::undefined(), |s| g.asset(s)));
@@ -330,8 +367,9 @@ unsafe extern "C-unwind" fn path(
         }
         let current = g.str_of(&unsafe { *r });
         if current.rsplit(['/', '\\']).next() == Some("savefile.json") {
-            if let Some(path) = PROBE.lock().unwrap().as_ref() {
-                unsafe { *r = g.s(path) };
+            if let Some((dir, _)) = current.rsplit_once(['/', '\\']) {
+                let path = PROBE.lock().unwrap().clone().unwrap_or_else(|| format!("{dir}/{RUN_FILE}"));
+                unsafe { *r = g.s(&path) };
             }
         }
     }

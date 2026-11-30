@@ -76,12 +76,72 @@ pub fn apply(g: G, state: State) {
         }
     }
 }
-static SLOTS: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
+static SLOTS: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
 static EXECUTING: AtomicBool = AtomicBool::new(false);
 static PERK_STEP: AtomicBool = AtomicBool::new(false);
 static BLOCK_REROLL: AtomicBool = AtomicBool::new(false);
 static CHARGED: AtomicBool = AtomicBool::new(false);
 static SEQ: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+pub struct CardOffer {
+    pub slot: u8,
+    pub cost: f64,
+    pub pack: bool,
+}
+impl CardOffer {
+    pub fn sane(self) -> bool { self.slot < 64 && (0.0..1e9).contains(&self.cost) }
+}
+
+#[derive(Default)]
+struct RewardVisit {
+    stage: Option<(u32, u32)>,
+    stock: Option<Vec<CardOffer>>,
+    pending: Option<(u64, CardOffer)>,
+    pack: Option<u64>,
+    pack_offer: bool,
+}
+static VISITS: LazyLock<Mutex<[RewardVisit; 3]>> = LazyLock::new(|| Mutex::new(Default::default()));
+static LAST_STOCK: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+static ACTIVE_PURCHASE: AtomicU64 = AtomicU64::new(0);
+static PACK_PURCHASE: AtomicU64 = AtomicU64::new(0);
+static PACK_SHOWN: AtomicU64 = AtomicU64::new(0);
+static MONEY_CLAIM: AtomicU64 = AtomicU64::new(0);
+
+// Snapshot the personal native lab grid before a purchase. The host reserves
+// the exact slot and price and consumes it once on successful completion.
+fn reward_stock(g: G, lab: V, selected: Option<V>) -> (Vec<CardOffer>, Option<u8>) {
+    let mut offers = Vec::new();
+    let mut selection = None;
+    let grid = g.get(lab, "grid");
+    for v in 0..g.arr_len(grid).min(8) {
+        let row = g.arr_get(grid, v);
+        for h in 0..g.arr_len(row).min(8) {
+            let spot = g.arr_get(row, h);
+            if !is_struct(&spot) || !truthy(&g.get(spot, "active")) { continue; }
+            let card = g.get(spot, "card");
+            if !is_struct(&card) { continue; }
+            let name = g.str_of(&g.get(card, "name"));
+            let pack = matches!(name.as_str(), "glitch_normal" | "glitch_mega");
+            if !pack && name != "get_money" { continue; }
+            let slot = (v * 8 + h) as u8;
+            if selected.is_some_and(|p| p.v == spot.v) { selection = Some(slot); }
+            let offer = CardOffer { slot, pack, cost: g.num(spot, "cost") * g.num(spot, "discount") };
+            if offer.sane() { offers.push(offer); }
+        }
+    }
+    (offers, selection)
+}
+unsafe extern "C-unwind" fn money_card(s: *mut c_void, o: *mut c_void, r: *mut V, n: i32, a: *mut *mut V) -> *mut V {
+    let native: ScriptFn = unsafe { std::mem::transmute(SLOTS[10].load(Ordering::Relaxed)) };
+    if client() && run() != 0 {
+        let direct = ACTIVE_PURCHASE.load(Ordering::Relaxed);
+        let pack = PACK_SHOWN.swap(0, Ordering::Relaxed);
+        let id = if direct != 0 { direct } else { pack };
+        if id != 0 { MONEY_CLAIM.store(id, Ordering::Relaxed); }
+    }
+    unsafe { native(s, o, r, n, a) }
+}
+
 struct Pending {
     context: usize,
     other: usize,
@@ -95,12 +155,14 @@ struct Pending {
     requested: bool,
     post: Option<(V, f64)>,
     perk_reroll: bool,
+    reward_slot: Option<u8>,
+    lab_reroll: bool,
 }
 static PENDING: LazyLock<Mutex<Option<Pending>>> = LazyLock::new(|| Mutex::new(None));
 // One request at a time per player. Reliable transport and monotonically increasing
 // IDs prevent repeated clicks/replayed packets from charging twice.
 static LAST: LazyLock<Mutex<[u64; 3]>> = LazyLock::new(|| Mutex::new([0; 3]));
-static RESERVED: LazyLock<Mutex<[Option<(u64, f64, bool)>; 3]>> = LazyLock::new(|| Mutex::new([None; 3]));
+static RESERVED: LazyLock<Mutex<[Option<(u64, f64, bool, bool)>; 3]>> = LazyLock::new(|| Mutex::new([None; 3]));
 fn charge(g: G, cost: f64) -> bool {
     let Some(p) = points(g) else { return false };
     let cash = g.num(p, "points");
@@ -152,6 +214,10 @@ fn queue(
         requested: false,
         post: None,
         perk_reroll: method == "reroll_perks",
+        lab_reroll: method == "reroll_shop",
+        reward_slot: if method == "activate" {
+            g.first("objLab").and_then(|lab| reward_stock(g, lab, Some(target)).1)
+        } else { None },
     });
 }
 unsafe extern "C-unwind" fn reward(
@@ -363,7 +429,9 @@ unsafe extern "C-unwind" fn spot_activate(
     unsafe { f(s, o, r, n, a) }
 }
 pub fn peer_left(g: G, peer: PeerId) {
-    if let Some((_, cost, _)) = RESERVED.lock().unwrap()[peer as usize].take() {
+    VISITS.lock().unwrap()[peer as usize] = RewardVisit::default();
+    LAST.lock().unwrap()[peer as usize] = 0;
+    if let Some((_, cost, _, _)) = RESERVED.lock().unwrap()[peer as usize].take() {
         if let Some(p) = points(g) {
             g.set(p, "points", real(g.num(p, "points") + cost));
         }
@@ -411,6 +479,7 @@ pub fn install(g: G) {
             "gml_Script_activate@anon@8290@ShopSpot@gml_Object_objLab_Other_10",
             spot_activate as *const (),
         ),
+        ("gml_Script_anon@7564@___struct___278@GlitchCards@GlitchCards", money_card as *const ()),
     ];
     for (i, (name, hook)) in hooks.into_iter().enumerate() {
         if SLOTS[i].load(Ordering::Relaxed) == 0 {
@@ -422,6 +491,9 @@ pub fn install(g: G) {
     }
 }
 pub fn reset(g: G) {
+    *VISITS.lock().unwrap() = Default::default();
+    *LAST_STOCK.lock().unwrap() = None;
+    for id in [&ACTIVE_PURCHASE, &PACK_PURCHASE, &PACK_SHOWN, &MONEY_CLAIM] { id.store(0, Ordering::Relaxed); }
     *PENDING.lock().unwrap() = None;
     *LAST.lock().unwrap() = [0; 3];
     *RESERVED.lock().unwrap() = [None; 3];
@@ -433,6 +505,31 @@ pub fn reset(g: G) {
 pub fn receive(g: G, c: &super::Coop, from: PeerId, msg: Msg) {
     let Some(net) = &c.net else { return };
     match msg {
+        Msg::LabOffers { run: r, level, sub, offers } if net.role == Role::Host && r == run() => {
+            if (level, sub) != super::rooms::level_sub(g) || !super::rooms::personal_hub_room(&g.room_name()) { return; }
+            let mut visits = VISITS.lock().unwrap();
+            let visit = &mut visits[from as usize];
+            if visit.stage != Some((level, sub)) {
+                *visit = RewardVisit { stage: Some((level, sub)), ..Default::default() };
+            }
+            if visit.stock.is_none() { visit.stock = Some(offers); }
+        }
+        Msg::PackOffer { run: r, id, level, sub, shown } if net.role == Role::Host && r == run() => {
+            let mut visits = VISITS.lock().unwrap();
+            let visit = &mut visits[from as usize];
+            if visit.pack == Some(id) && visit.stage == Some((level, sub)) && (level, sub) == super::rooms::level_sub(g) {
+                visit.pack_offer = shown;
+                if !shown { visit.pack = None; }
+            }
+        }
+        Msg::CardReward { run: r, id } if net.role == Role::Host && r == run() => {
+            let mut visits = VISITS.lock().unwrap();
+            let visit = &mut visits[from as usize];
+            if visit.pack != Some(id) || !visit.pack_offer || visit.stage != Some(super::rooms::level_sub(g)) || c.travel.committed() { return; }
+            visit.pack = None;
+            visit.pack_offer = false;
+            credit_card(g);
+        }
         Msg::PurchaseRequest {
             run: r,
             id,
@@ -440,7 +537,7 @@ pub fn receive(g: G, c: &super::Coop, from: PeerId, msg: Msg) {
             room,
             level,
             sub,
-            perk_reroll,
+            perk_reroll, reward_slot, lab_reroll,
         } if r == run() && net.role == Role::Host => {
             let mut last = LAST.lock().unwrap();
             if id <= last[from as usize] {
@@ -457,7 +554,11 @@ pub fn receive(g: G, c: &super::Coop, from: PeerId, msg: Msg) {
             } else {
                 matches!(room.as_str(), "Room_shop" | "Room_hub" | "Room_hub_1")
             };
-            let denied = if reserved[from as usize].is_some() { Some("purchase already reserved") }
+            let mut visits = VISITS.lock().unwrap();
+            let visit = &mut visits[from as usize];
+            let offer = visit.stock.as_ref().and_then(|stock| stock.iter().find(|o| Some(o.slot) == reward_slot && o.cost == cost)).copied();
+            let denied = if reward_slot.is_some() && (offer.is_none() || visit.stage != Some((level, sub)) || room != "Room_shop") { Some("card offer unavailable") }
+                else if reserved[from as usize].is_some() { Some("purchase already reserved") }
                 else if c.travel.committed() { Some("shared travel committed") }
                 else if !purchase_screen { Some("invalid purchase screen") }
                 else if !super::rooms::personal_hub_room(&host_room) { Some("host outside hub visit") }
@@ -469,7 +570,8 @@ pub fn receive(g: G, c: &super::Coop, from: PeerId, msg: Msg) {
                 crate::log(&format!("economy: rejected purchase {id} from peer {from}: {reason} (buyer {room} {level}.{sub}, host {host_room}, cost {cost})"));
             }
             if ok {
-                reserved[from as usize] = Some((id, cost, perk_reroll));
+                reserved[from as usize] = Some((id, cost, perk_reroll, lab_reroll));
+                visit.pending = offer.map(|o| (id, o));
             }
             net.broadcast(Msg::PurchaseResult {
                 run: r,
@@ -502,6 +604,7 @@ pub fn receive(g: G, c: &super::Coop, from: PeerId, msg: Msg) {
                         // Reserved funds count for native affordability checks; the
                         // host has already charged them, so use_points is suppressed.
                         g.set(wallet, "points", real(cash + p.cost));
+                        ACTIVE_PURCHASE.store(id, Ordering::Relaxed);
                         EXECUTING.store(true, Ordering::Relaxed);
                         // Tween callbacks need a real calling context as well as
                         // a bound method; a null builtin caller crashes TGMX.
@@ -519,6 +622,7 @@ pub fn receive(g: G, c: &super::Coop, from: PeerId, msg: Msg) {
                             };
                         }
                         EXECUTING.store(false, Ordering::Relaxed);
+                        ACTIVE_PURCHASE.store(0, Ordering::Relaxed);
                         if let Some((menu, cost)) = p.post {
                             g.set(menu, "reroll_cost", real(cost));
                             CHARGED.store(true, Ordering::Relaxed);
@@ -526,10 +630,14 @@ pub fn receive(g: G, c: &super::Coop, from: PeerId, msg: Msg) {
                         g.set(wallet, "points", real(cash));
                     }
                 }
+                let applied = ok && valid && CHARGED.load(Ordering::Relaxed);
+                if applied && p.lab_reroll { *LAST_STOCK.lock().unwrap() = None; }
+                if applied && p.reward_slot.is_some() { PACK_PURCHASE.store(id, Ordering::Relaxed); }
                 net.broadcast(Msg::PurchaseDone {
                     run: r,
                     id,
-                    applied: ok && valid && CHARGED.load(Ordering::Relaxed),
+                    applied,
+                    money_card: MONEY_CLAIM.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok(),
                 });
                 g.call(
                     "variable_global_set",
@@ -540,12 +648,20 @@ pub fn receive(g: G, c: &super::Coop, from: PeerId, msg: Msg) {
         Msg::PurchaseDone {
             run: r,
             id,
-            applied,
+            applied, money_card,
         } if r == run() && net.role == Role::Host => {
             let mut reserved = RESERVED.lock().unwrap();
-            if let Some((expected, cost, perk_reroll)) = reserved[from as usize] {
+            if let Some((expected, cost, perk_reroll, lab_reroll)) = reserved[from as usize] {
                 if id == expected {
                     reserved[from as usize] = None;
+                    let mut visits = VISITS.lock().unwrap();
+                    let visit = &mut visits[from as usize];
+                    if let Some((_, offer)) = visit.pending.take().filter(|(i, _)| *i == id && applied && visit.stage == Some(super::rooms::level_sub(g))) {
+                        if let Some(stock) = &mut visit.stock { stock.retain(|o| o.slot != offer.slot); }
+                        if offer.pack { visit.pack = Some(id); visit.pack_offer = false; }
+                        else if money_card { credit_card(g); }
+                    }
+                    if applied && lab_reroll { visit.stock = None; }
                     if applied && perk_reroll {
                         if let Some(progress)=g.first("objGameProgress") {
                             // Native perk rerolls double this factor. Apply the
@@ -564,11 +680,53 @@ pub fn receive(g: G, c: &super::Coop, from: PeerId, msg: Msg) {
         _ => {}
     }
 }
+fn credit_card(g: G) {
+    if let Some(wallet) = points(g) {
+        let args = g.call("array_create", &[real(1.0), real(5000.0)]);
+        g.call("method_call", &[g.get(wallet, "add_points"), args]);
+    }
+}
 pub fn tick(g: G, c: &super::Coop) {
     if run() == 0 {
         return;
     }
     let Some(net) = &c.net else { return };
+    if client() {
+        let (level, sub) = super::rooms::level_sub(g);
+        if g.room_name() == "Room_shop" {
+            let mut last = LAST_STOCK.lock().unwrap();
+            if *last != Some((level, sub)) {
+                if let Some(lab) = g.first("objLab") {
+                    let (offers, _) = reward_stock(g, lab, None);
+                    net.broadcast(Msg::LabOffers { run: run(), level, sub, offers });
+                    *last = Some((level, sub));
+                }
+            }
+        }
+        let id = PACK_PURCHASE.load(Ordering::Relaxed);
+        if id != 0 && g.room_name() == "Room_select_tool" {
+            if let Some(menu) = g.first("objToolCards") {
+                let rows = g.get(menu, "rows");
+                if g.arr_len(rows) == 0 { return; }
+                let shown = (0..g.arr_len(rows)).any(|i| {
+                    let card = g.get(g.arr_get(rows, i), "card");
+                    is_struct(&card) && g.str_of(&g.get(card, "name")) == "get_money"
+                });
+                net.broadcast(Msg::PackOffer { run: run(), id, level, sub, shown });
+                if shown {
+                    PACK_SHOWN.store(id, Ordering::Relaxed);
+                }
+                PACK_PURCHASE.store(0, Ordering::Relaxed);
+            }
+        } else if g.room_name() != "Room_select_tool" {
+            let declined = PACK_SHOWN.swap(0, Ordering::Relaxed);
+            if declined != 0 {
+                net.broadcast(Msg::PackOffer { run: run(), id: declined, level, sub, shown: false });
+            }
+        }
+        let claim = MONEY_CLAIM.swap(0, Ordering::Relaxed);
+        if claim != 0 { net.broadcast(Msg::CardReward { run: run(), id: claim }); }
+    }
     let request = {
         let mut p = PENDING.lock().unwrap();
         p.as_mut().filter(|p| !p.requested).map(|p| {
@@ -581,6 +739,8 @@ pub fn tick(g: G, c: &super::Coop) {
                 level: p.level,
                 sub: p.sub,
                 perk_reroll: p.perk_reroll,
+                reward_slot: p.reward_slot,
+                lab_reroll: p.lab_reroll,
             }
         })
     };

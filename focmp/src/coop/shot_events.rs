@@ -158,17 +158,54 @@ static EVENTS: LazyLock<Vec<(&str, AtomicUsize)>> = LazyLock::new(|| {
         ("gml_Object_objDarkMatter_Create_0", AtomicUsize::new(0)),
         ("gml_Object_objDarkMatter_Step_0", AtomicUsize::new(0)),
         ("gml_Object_objDarkMatter_Draw_0", AtomicUsize::new(0)),
-        ("gml_Object_objDarkMatter_1_Create_0", AtomicUsize::new(0)),
-        ("gml_Object_objDarkMatter_1_Step_0", AtomicUsize::new(0)),
-        ("gml_Object_objDarkMatter_1_Draw_0", AtomicUsize::new(0)),
+        ("gml_Object_objMeleeHook_Create_0", AtomicUsize::new(0)),
+        ("gml_Object_objMeleeHook_Alarm_0", AtomicUsize::new(0)),
+        ("gml_Object_objMeleeHook_Step_0", AtomicUsize::new(0)),
+        ("gml_Object_objMeleeHook_Other_7", AtomicUsize::new(0)),
+        ("gml_Object_objMeleeHook_Draw_0", AtomicUsize::new(0)),
+        ("gml_Object_objMeleeHook_CleanUp_0", AtomicUsize::new(0)),
+        ("gml_Object_objDarkMatter_Destroy_0", AtomicUsize::new(0)),
+        ("gml_Object_objDarkMatter_Other_10", AtomicUsize::new(0)),
+        ("gml_Object_objDarkMatter_Other_11", AtomicUsize::new(0)),
+        ("gml_Object_objBoom_Alarm_4", AtomicUsize::new(0)),
     ]
 });
 macro_rules! events {($($i:literal=>$name:ident),*)=>{
  $(unsafe extern "C-unwind" fn $name(s:*mut c_void,o:*mut c_void){unsafe{event(s,o,$i)}})*
  fn functions()->Vec<*const ()>{vec![$($name as *const ()),*]}
 }}
-events!(0=>e0,1=>e1,2=>e2,3=>e3,4=>e4,5=>e5,6=>e6,7=>e7,8=>e8,9=>e9,10=>e10,11=>e11,12=>e12,13=>e13,14=>e14,15=>e15,16=>e16,17=>e17,18=>e18,19=>e19,20=>e20,21=>e21,22=>e22,23=>e23,24=>e24,25=>e25,26=>e26,27=>e27,28=>e28,29=>e29,30=>e30,31=>e31,32=>e32,33=>e33,34=>e34,35=>e35,36=>e36,37=>e37,38=>e38,39=>e39,40=>e40,41=>e41,42=>e42,43=>e43,44=>e44,45=>e45,46=>e46,47=>e47,48=>e48,49=>e49,50=>e50,51=>e51,52=>e52,53=>e53,54=>e54,55=>e55,56=>e56,57=>e57,58=>e58,59=>e59,60=>e60,61=>e61,62=>e62,63=>e63,64=>e64,65=>e65,66=>e66,67=>e67,68=>e68,69=>e69,70=>e70,71=>e71,72=>e72,73=>e73,74=>e74,75=>e75,76=>e76,77=>e77,78=>e78,79=>e79,80=>e80,81=>e81,82=>e82,83=>e83);
+events!(0=>e0,1=>e1,2=>e2,3=>e3,4=>e4,5=>e5,6=>e6,7=>e7,8=>e8,9=>e9,10=>e10,11=>e11,12=>e12,13=>e13,14=>e14,15=>e15,16=>e16,17=>e17,18=>e18,19=>e19,20=>e20,21=>e21,22=>e22,23=>e23,24=>e24,25=>e25,26=>e26,27=>e27,28=>e28,29=>e29,30=>e30,31=>e31,32=>e32,33=>e33,34=>e34,35=>e35,36=>e36,37=>e37,38=>e38,39=>e39,40=>e40,41=>e41,42=>e42,43=>e43,44=>e44,45=>e45,46=>e46,47=>e47,48=>e48,49=>e49,50=>e50,51=>e51,52=>e52,53=>e53,54=>e54,55=>e55,56=>e56,57=>e57,58=>e58,59=>e59,60=>e60,61=>e61,62=>e62,63=>e63,64=>e64,65=>e65,66=>e66,67=>e67,68=>e68,69=>e69,70=>e70,71=>e71,72=>e72,73=>e73,74=>e74,75=>e75,76=>e76,77=>e77,78=>e78,79=>e79,80=>e80,81=>e81,82=>e82,83=>e83,84=>e84,85=>e85,86=>e86,87=>e87,88=>e88,89=>e89,90=>e90);
+static REPEAT_BOOM: AtomicUsize = AtomicUsize::new(0);
+unsafe extern "C-unwind" fn repeat_boom(s: *mut c_void, o: *mut c_void, r: *mut crate::engine::V, n: i32, a: *mut *mut crate::engine::V) -> *mut crate::engine::V {
+    let native: crate::hooks::ScriptFn = unsafe { std::mem::transmute(REPEAT_BOOM.load(Ordering::Relaxed)) };
+    let scope = G::new().and_then(|g| {
+        let parent = unsafe { g.rt.builtin_var_of("id", s) }?;
+        let id = g.num(parent, "focmp_shot_id") as u32;
+        if id == 0 { return None; }
+        let part = g.num(parent, "focmp_shot_part") as u32;
+        let salt = rng::mix(g.num(parent, "focmp_shot_salt") as u64 ^ ((part as u64) << 32) ^ 0xb004) as u32;
+        let random = rng::Scope::seeded(g, salt);
+        let shots = group(g.num(parent, "focmp_shot_peer") as u8, id, g.num(parent, "focmp_visual") != 0.0, g.num(parent, "focmp_enemy_attack") != 0.0);
+        // The native callback creates one repeat. Keep its parent's part in
+        // the low bits and advance the generation on each deferred repeat.
+        GROUP.with(|group| {
+            if let Some(group) = group.borrow_mut().as_mut() {
+                group.ordinal = part.wrapping_add(0xffff);
+            }
+        });
+        Some((random, shots))
+    });
+    let result = unsafe { native(s, o, r, n, a) };
+    drop(scope);
+    result
+}
 pub fn install(g: G) {
+    if REPEAT_BOOM.load(Ordering::Relaxed) == 0 {
+        match hooks::install(g.rt, "gml_Script_anon@6207@gml_Object_objBoom_Create_0", repeat_boom as *const ()) {
+            Ok(f) => REPEAT_BOOM.store(f as usize, Ordering::Relaxed),
+            Err(e) => crate::log(&format!("repeat boom: {e}")),
+        }
+    }
     for (i, (name, slot)) in EVENTS.iter().enumerate() {
         if slot.load(Ordering::Relaxed) == 0 {
             match hooks::install(g.rt, name, functions()[i]) {
@@ -211,6 +248,16 @@ unsafe fn event(s: *mut c_void, o: *mut c_void, i: usize) {
         return;
     }
     let peer = g.num(inst, "focmp_shot_peer") as u8;
+    let event = EVENTS[i].0;
+    if peer != super::MY_ID.load(Ordering::Relaxed) && g.num(inst, "focmp_enemy_attack") == 0.0 {
+        if event == "gml_Object_objMeleeHook_Step_0" {
+            let anchor = super::COOP.try_lock().ok().and_then(|c| c.ghosts.get(peer).map(|gh| gh.body));
+            g.set(inst, "Owner", anchor.filter(|v| g.exists(*v)).unwrap_or(real(-4.0)));
+        } else if event == "gml_Object_objMeleeTwoHanded_Step_0" {
+            g.set(inst, "Owner", real(-4.0));
+            g.set(inst, "Owner_set", boolean(false));
+        }
+    }
     let part = g.num(inst, "focmp_shot_part") as u32;
     let field = format!("focmp_rng_event_{i}");
     let count = g.num(inst, &field) as u32;
