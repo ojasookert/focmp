@@ -156,9 +156,10 @@ unsafe impl Sync for Runtime {}
 
 impl Runtime {
     /// Callers use the historical first-column names. Resolve the corresponding
-    /// methods on v1.0.04 by their verified compiler-generated aliases.
+    /// methods on v1.1.00 by their verified compiler-generated aliases.
     /// Never guess by method order or strip numeric suffixes: siblings share an ABI.
     const RENAMED: &[&[&str]] = &[
+        &["gml_Script_anon@741@gml_Object_objEnemyMASTER_Other_13", "gml_Script_anon@961@gml_Object_objEnemyMASTER_Other_13"],
         &["gml_Script_anon@6600@gml_Object_objMusic_Create_0", "gml_Script_anon@6687@gml_Object_objMusic_Create_0", "gml_Script_anon@6728@gml_Object_objMusic_Create_0"],
         &["gml_Script_anon@9629@gml_Object_objPlayer_Other_11", "gml_Script_anon@9819@gml_Object_objPlayer_Other_11", "gml_Script_anon@10922@gml_Object_objPlayer_Other_11", "gml_Script_anon@11744@gml_Object_objPlayer_Other_11"],
         &["gml_Script_anon@1721@gml_Object_objGun_Create_0", "gml_Script_anon@1740@gml_Object_objGun_Create_0", "gml_Script_anon@1775@gml_Object_objGun_Create_0", "gml_Script_anon@1806@gml_Object_objGun_Create_0"],

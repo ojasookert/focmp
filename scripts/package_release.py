@@ -23,9 +23,9 @@ print('Archive integrity and every packaged file verified.')
 # Game versions this release supports: Flashes_of_Chaos.exe (GameMaker runner) and data.win (game code and assets)
 # both identify a version; steam_build is shown to players. Add an entry when the mod is updated for a game update.
 GAME_VERSIONS=[
-    {'name':'v1.0.04 beta','steam_build':27012054,
-     'exe_sha256':'1a554494273898d868f7854126e51eea26ce0f3eb0d649e6338082b109d5e743',
-     'data_sha256':'d199cf16a831eb2acc250c39f80c5c7121a7b02654ff5543522ba200437cdb2a'},
+    {'name':'v1.1.00','steam_build':27452232,
+     'exe_sha256':'eb16eef67db1bfba0bb7ae0fd14fb9eb7a6579fafa167638a3556556c5f94146',
+     'data_sha256':'d4efc7f1266af00e0af18b9b311a1339080a36eda3b9a60efe47be00512f66cc'},
 ]
 
 manifest={

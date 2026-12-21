@@ -1,8 +1,7 @@
 //! Isolate modded saves before the first native load. Never import an active run.
 //!
-//! A co-op run saves exactly where a modded single-player run does: the
-//! player's modded 1.0.04 run slot, rewritten by the game's own autosave. There
-//! is one save, the latest; "Start from save" resumes it and a team wipe ends it.
+//! The native autosave writes co-op runs to the same modded slot as the
+//! 1.0.04 beta. Start from save resumes the latest run. A team wipe ends it.
 use crate::{
     engine::{G, V},
     hooks::ScriptFn,
